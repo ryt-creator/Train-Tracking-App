@@ -6,13 +6,29 @@ const RADIUS_M = 80, TTL_MS = 20000;
 // Latest ping per open connection. No IDs, no history, no logging, memory only.
 const pings = new Map();
 
+// Anonymous rider status reports, shared with everyone and dropped after 20 minutes
+const REPORT_TTL_MS = 20 * 60 * 1000;
+const LINES = ['NS', 'AIR', 'BUS'];
+const STATUSES = ['On Time', 'Minor Delay', 'Platform Crowded', 'Bus Delayed'];
+let reports = [];
+
 wss.on('connection', sock => {
   sock.on('error', () => {});
   sock.on('close', () => pings.delete(sock));
   sock.on('message', raw => {
     try {
-      const { mode, lat, lon, hdg, v } = JSON.parse(raw);
+      const m = JSON.parse(raw);
       const now = Date.now();
+
+      if (m.type === 'report') {
+        if (!LINES.includes(m.line) || !STATUSES.includes(m.status)) return;
+        if (now - (sock.lastReport || 0) < 60000) return; // one per minute per connection
+        sock.lastReport = now;
+        reports = [...reports.slice(-99), { line: m.line, status: m.status, exp: now + REPORT_TTL_MS }];
+        return;
+      }
+
+      const { mode, lat, lon, hdg, v } = m;
       if (!['train', 'bus'].includes(mode) || ![lat, lon, hdg, v].every(Number.isFinite)) return;
       if (lat < -26.4 || lat > -25.5 || lon < 27.8 || lon > 28.5 || v < 0 || v > 47) return;
       if (now - (pings.get(sock)?.t || 0) < 1000) return; // rate limit
@@ -52,6 +68,10 @@ function cluster(now) {
 }
 
 setInterval(() => {
-  const msg = JSON.stringify(cluster(Date.now()));
+  const vehicles = cluster(Date.now()); // also drops expired pings
+  reports = reports.filter(r => r.exp > Date.now());
+  const msg = JSON.stringify({ vehicles, viewers: wss.clients.size - pings.size, reports });
   for (const c of wss.clients) if (c.readyState === 1) c.send(msg);
 }, 1000);
+
+console.log(`Listening on port ${wss.options.port}`);
